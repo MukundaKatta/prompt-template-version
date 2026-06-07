@@ -7,6 +7,7 @@ import json
 import pytest
 
 from prompt_template_version import (
+    InvalidName,
     InvalidVersion,
     PromptNotFound,
     PromptRegistry,
@@ -205,3 +206,54 @@ def test_in_memory_when_no_storage_dir():
     reg.register("sys", "1.0.0", "v")
     # No filesystem side effects to verify; just sanity check the API
     assert reg.get("sys").content == "v"
+
+
+# ---- name validation ------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["", "   ", ".", "..", "a/b", "a\\b", "x\0y"])
+def test_register_rejects_unsafe_name(bad):
+    reg = PromptRegistry()
+    with pytest.raises(InvalidName):
+        reg.register(bad, "1.0.0", "x")
+
+
+def test_register_unsafe_name_does_not_persist(tmp_path):
+    # A name with a path separator must not write outside (or break) storage,
+    # and must not leave a half-registered entry behind.
+    reg = PromptRegistry(storage_dir=str(tmp_path))
+    with pytest.raises(InvalidName):
+        reg.register("evil/../escape", "1.0.0", "x")
+    assert reg.names() == []
+    assert list(tmp_path.iterdir()) == []
+
+
+# ---- hash integrity on load ----------------------------------------------
+
+
+def test_from_dict_recomputes_missing_hash():
+    pv = PromptVersion.from_dict({"name": "sys", "version": "1.0.0", "content": "hi"})
+    assert pv.content_sha256 == PromptVersion.hash_content("hi")
+
+
+def test_from_dict_rejects_mismatched_hash():
+    with pytest.raises(ValueError):
+        PromptVersion.from_dict(
+            {
+                "name": "sys",
+                "version": "1.0.0",
+                "content": "real content",
+                "content_sha256": "deadbeef" * 8,
+            }
+        )
+
+
+def test_load_rejects_tampered_content_hash(tmp_path):
+    reg = PromptRegistry(storage_dir=str(tmp_path))
+    reg.register("sys", "1.0.0", "real content")
+    p = tmp_path / "sys.json"
+    data = json.loads(p.read_text("utf-8"))
+    data["versions"]["1.0.0"]["content_sha256"] = "deadbeef" * 8
+    p.write_text(json.dumps(data), "utf-8")
+    with pytest.raises(ValueError):
+        PromptRegistry(storage_dir=str(tmp_path))

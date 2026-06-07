@@ -50,6 +50,7 @@ __all__ = [
     "PromptNotFound",
     "VersionNotFound",
     "InvalidVersion",
+    "InvalidName",
     "parse_semver",
 ]
 
@@ -68,12 +69,34 @@ def parse_semver(version: str) -> tuple[int, int, int]:
         raise InvalidVersion(version) from exc
 
 
+def _validate_name(name: str) -> None:
+    """Reject names that are empty/whitespace or unsafe as a `<name>.json` filename.
+
+    A prompt name becomes a filename when ``storage_dir`` is set. Empty names
+    produce a stray ``.json`` file, and path separators would either write
+    outside the storage directory or raise a confusing ``FileNotFoundError``
+    mid-write, leaving the in-memory and on-disk state inconsistent.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise InvalidName(name)
+    if name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
+        raise InvalidName(name)
+
+
 class InvalidVersion(ValueError):
     """Raised when a version string is not MAJOR.MINOR.PATCH integers."""
 
     def __init__(self, version: str):
         self.version = version
         super().__init__(f"not a valid MAJOR.MINOR.PATCH version: {version!r}")
+
+
+class InvalidName(ValueError):
+    """Raised when a prompt name is empty or unsafe as a `<name>.json` filename."""
+
+    def __init__(self, name: object):
+        self.name = name
+        super().__init__(f"not a valid prompt name: {name!r}")
 
 
 class PromptNotFound(KeyError):
@@ -123,14 +146,24 @@ class PromptVersion:
 
     @classmethod
     def from_dict(cls, obj: dict[str, Any]) -> "PromptVersion":
+        content = obj["content"]
+        actual = cls.hash_content(content)
+        stored = obj.get("content_sha256", "") or actual
+        if stored != actual:
+            # The whole point of content_sha256 is trace correlation; a hash
+            # that no longer matches its content means the file is corrupt or
+            # was tampered with. Surface that instead of loading a wrong hash.
+            raise ValueError(
+                f"content_sha256 mismatch for {obj.get('name')!r}@"
+                f"{obj.get('version')!r}: stored {stored!r}, computed {actual!r}"
+            )
         return cls(
             name=obj["name"],
             version=obj["version"],
-            content=obj["content"],
+            content=content,
             notes=obj.get("notes", ""),
             created_at=float(obj.get("created_at", 0.0)),
-            content_sha256=obj.get("content_sha256", "")
-            or cls.hash_content(obj["content"]),
+            content_sha256=stored,
         )
 
 
@@ -177,6 +210,7 @@ class PromptRegistry:
         set_default: bool = True,
     ) -> PromptVersion:
         """Add a new version. By default makes it the new default."""
+        _validate_name(name)
         parse_semver(version)
         entry = self._entries.setdefault(name, _Entry(name=name))
         if version in entry.versions:
